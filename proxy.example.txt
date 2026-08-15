@@ -1,0 +1,8 @@
+# Optional: copy this file to proxy.txt and add one proxy per line.
+# Do not commit proxy credentials.
+#
+# ip:port
+# user:pass@ip:port
+# http://user:pass@ip:port
+# socks5://user:pass@ip:port
+

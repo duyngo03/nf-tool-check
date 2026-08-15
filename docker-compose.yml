@@ -1,0 +1,27 @@
+services:
+  api:
+    build:
+      context: .
+    image: netflix-cookie-checker-handover:local
+    command:
+      - uvicorn
+      - service_api:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    environment:
+      API_TOKEN: ${API_TOKEN:?Set API_TOKEN in .env or the shell environment}
+      SELENIUM_PAGE_LOAD_TIMEOUT_SECONDS: ${SELENIUM_PAGE_LOAD_TIMEOUT_SECONDS:-30}
+      SELENIUM_MAX_CONCURRENT: ${SELENIUM_MAX_CONCURRENT:-2}
+      SELENIUM_QUEUE_TIMEOUT_SECONDS: ${SELENIUM_QUEUE_TIMEOUT_SECONDS:-120}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./config.yml:/app/config.yml:ro
+      - ./proxy.txt:/app/proxy.txt:ro
+      - ./output:/app/output
+      - ./failed:/app/failed
+      - ./broken:/app/broken
+      - ./debug:/app/debug
+    restart: unless-stopped

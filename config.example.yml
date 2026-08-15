@@ -1,0 +1,53 @@
+# Safe template. Keep secrets in environment variables or an untracked config.yml.
+service_api:
+  token: ""
+
+txt_fields:
+  name: false
+  email: false
+  plan: true
+  country: true
+  member_since: false
+  quality: true
+  max_streams: true
+  plan_price: true
+  next_billing: true
+  payment_method: true
+  card: false
+  phone: false
+  hold_status: false
+  extra_members: true
+  email_verified: false
+  membership_status: false
+  profiles: true
+  user_guid: false
+
+nftoken: false
+add_emojis: "webhook"
+
+notifications:
+  webhook:
+    enabled: false
+    url: ""
+    mode: "full"
+    plans: "all"
+  telegram:
+    enabled: false
+    bot_token: ""
+    chat_id: ""
+    mode: "full"
+    plans: "all"
+
+display:
+  mode: "simple"
+
+retries:
+  error_proxy_attempts: 3
+  nftoken_attempts: 1
+
+performance:
+  request_timeout_seconds: 15
+  fallback_account_page: false
+  retry_incomplete_info: false
+  nftoken_for_free: false
+
