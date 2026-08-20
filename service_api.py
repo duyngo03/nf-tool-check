@@ -382,7 +382,16 @@ class CookieCheckResponse(BaseModel):
     applied_txt_fields: Optional[Dict[str, bool]] = None
     proxy_source: Optional[str] = None
     proxy_used: Optional[str] = None
-    proxies_tried: Optional[int] = None    
+    proxies_tried: Optional[int] = None
+
+    # Spec 2 additive field. `status` is always populated going forward.
+    # Literal["LIVE","DIE","EXPIRED","LOCKED","UNKNOWN"] — kept as `str` so
+    # this file stays Pydantic-v1-friendly for anyone pinning the older stack.
+    status: str = Field(
+        default="UNKNOWN",
+        description="Canonical alive-check verdict derived per Spec 2.",
+    )
+
 
 class LoginLinkResponse(BaseModel):
     ok: bool
@@ -410,6 +419,20 @@ class LoginLinkResponse(BaseModel):
     nftoken_expires_at_unix: Optional[int] = Field(
         default=None,
         description="Unix-ts twin of nftoken_expires_at_utc for machine consumers.",
+    )
+
+    # Spec 2 additive fields. `status` is always populated; `tv_activation`
+    # is set only on the active_device == "tv" branch.
+    status: str = Field(
+        default="UNKNOWN",
+        description="Canonical alive-check verdict derived per Spec 2.",
+    )
+    tv_activation: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "TV activation surface for the FE. Shape: "
+            "{ok: bool, code: str | None, code_expires_at_unix: int | None}."
+        ),
     )
 
 
@@ -1559,6 +1582,93 @@ def health(_: None = Depends(require_api_token)) -> Dict[str, str]:
     return {"status": "ok"}
 
 
+# ---------------------------------------------------------------------------
+# Spec 2: canonical alive-check verdict.
+#
+# The FE consumes this single string instead of stitching together
+# valid_cookie/is_subscribed/hold_status/next_billing itself. Rule mirrors
+# CROSS_SPEC exactly; see class LoginLinkResponse docstring for the contract.
+# ---------------------------------------------------------------------------
+_TRANSPORT_REASON_SIGNALS = (
+    "timeout",
+    "proxy",
+    "transport",
+    "no proxy available",
+    "request error",
+    "request failed",
+    "httpx unavailable",
+    "no fallback proxies",
+)
+
+
+def _derive_status(
+    cookie_check: Optional[CookieCheckResponse],
+    tv_result: Any = None,
+    info_fields: Optional[Dict[str, str]] = None,
+    exception: Optional[BaseException] = None,
+) -> str:
+    """Derive the Spec-2 canonical status string.
+
+    Precedence (first hit wins):
+      1. caller caught a transport-layer exception       -> UNKNOWN
+      2. cookie_check is None                            -> UNKNOWN
+      3. valid_cookie == False:
+           - if reason names a transport/proxy failure   -> UNKNOWN
+           - else                                        -> DIE
+      4. info_fields.hold_status == "Yes"                -> LOCKED
+      5. is_subscribed == False                          -> DIE
+      6. is_subscribed and next_billing parses to past   -> EXPIRED
+      7. is_subscribed                                   -> LIVE
+
+    `tv_result` is accepted for future extension (Spec 2 keeps LIVE/DIE/... on
+    the cookie itself; TV activation surfaces via tv_activation, not status).
+    """
+    if exception is not None:
+        return "UNKNOWN"
+    if cookie_check is None:
+        return "UNKNOWN"
+    if not cookie_check.valid_cookie:
+        reason = (cookie_check.reason or "").lower()
+        if any(sig in reason for sig in _TRANSPORT_REASON_SIGNALS):
+            return "UNKNOWN"
+        return "DIE"
+    fields = info_fields if info_fields is not None else (cookie_check.info_fields or {})
+    if fields and fields.get("hold_status") == "Yes":
+        return "LOCKED"
+    if not cookie_check.is_subscribed:
+        return "DIE"
+    if fields:
+        raw_next = fields.get("next_billing")
+        if raw_next and raw_next not in {"UNKNOWN", "N/A", ""}:
+            try:
+                parsed = checker.parse_localized_date(raw_next)
+            except Exception:
+                parsed = None
+            if parsed is not None:
+                try:
+                    if parsed.timestamp() < time.time():
+                        return "EXPIRED"
+                except Exception:
+                    pass
+    return "LIVE"
+
+
+def _build_tv_activation(
+    active_device: Optional[str],
+    tv_activation_ok: Optional[bool],
+    tv_code: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Shape the tv_activation payload per Spec 2. Returns None off the TV
+    branch so old (non-TV) callers keep their historical shape."""
+    if active_device != "tv":
+        return None
+    return {
+        "ok": bool(tv_activation_ok),
+        "code": tv_code,
+        "code_expires_at_unix": None,
+    }
+
+
 def _check_cookie_sync(payload: CookieCheckRequest) -> CookieCheckResponse:
     """Original sync cookie-check body. Kept intact for CHECKER_ASYNC_MODE=false
     and for the sync /login-link dispatcher below."""
@@ -1620,7 +1730,7 @@ def _check_cookie_sync(payload: CookieCheckRequest) -> CookieCheckResponse:
         reason = request_reason or (checker.describe_http_error(status_code) if status_code else "request failed")
         if reason == "request failed" and not proxy_pool:
             reason = "no proxy available"
-        return CookieCheckResponse(
+        _sync_fail_resp = CookieCheckResponse(
             ok=True,
             valid_cookie=False,
             is_subscribed=False,
@@ -1632,10 +1742,12 @@ def _check_cookie_sync(payload: CookieCheckRequest) -> CookieCheckResponse:
             proxy_used=last_proxy_url,
             proxies_tried=proxies_tried,
         )
+        _sync_fail_resp.status = _derive_status(_sync_fail_resp)
+        return _sync_fail_resp
 
     info = extracted_info or checker.extract_info(response_text)
     if not info or not info.get("countryOfSignup"):
-        return CookieCheckResponse(
+        _sync_incomplete_resp = CookieCheckResponse(
             ok=True,
             valid_cookie=False,
             is_subscribed=False,
@@ -1647,6 +1759,8 @@ def _check_cookie_sync(payload: CookieCheckRequest) -> CookieCheckResponse:
             proxy_used=last_proxy_url,
             proxies_tried=proxies_tried,
         )
+        _sync_incomplete_resp.status = _derive_status(_sync_incomplete_resp)
+        return _sync_incomplete_resp
 
     membership_status = checker.decode_netflix_value(info.get("membershipStatus"))
     is_subscribed = membership_status == "CURRENT_MEMBER"
@@ -1663,7 +1777,7 @@ def _check_cookie_sync(payload: CookieCheckRequest) -> CookieCheckResponse:
             for key, value in (config.get("txt_fields") or {}).items()
         }
 
-    return CookieCheckResponse(
+    _sync_ok_resp = CookieCheckResponse(
         ok=True,
         valid_cookie=True,
         is_subscribed=is_subscribed,
@@ -1680,6 +1794,8 @@ def _check_cookie_sync(payload: CookieCheckRequest) -> CookieCheckResponse:
         proxy_used=last_proxy_url,
         proxies_tried=proxies_tried,
     )
+    _sync_ok_resp.status = _derive_status(_sync_ok_resp)
+    return _sync_ok_resp
 
 
 # ---------------------------------------------------------------------------
@@ -1820,7 +1936,7 @@ async def check_cookie_async(payload: CookieCheckRequest) -> CookieCheckResponse
             if reason == "request failed" and not proxy_pool:
                 reason = "no proxy available"
             span.set_attribute("valid_cookie", False)
-            return CookieCheckResponse(
+            _async_fail_resp = CookieCheckResponse(
                 ok=True,
                 valid_cookie=False,
                 is_subscribed=False,
@@ -1832,11 +1948,13 @@ async def check_cookie_async(payload: CookieCheckRequest) -> CookieCheckResponse
                 proxy_used=last_proxy_url,
                 proxies_tried=proxies_tried,
             )
+            _async_fail_resp.status = _derive_status(_async_fail_resp)
+            return _async_fail_resp
 
         info = extracted_info or checker.extract_info(response_text)
         if not info or not info.get("countryOfSignup"):
             span.set_attribute("valid_cookie", False)
-            return CookieCheckResponse(
+            _async_incomplete_resp = CookieCheckResponse(
                 ok=True,
                 valid_cookie=False,
                 is_subscribed=False,
@@ -1848,6 +1966,8 @@ async def check_cookie_async(payload: CookieCheckRequest) -> CookieCheckResponse
                 proxy_used=last_proxy_url,
                 proxies_tried=proxies_tried,
             )
+            _async_incomplete_resp.status = _derive_status(_async_incomplete_resp)
+            return _async_incomplete_resp
 
         membership_status = checker.decode_netflix_value(info.get("membershipStatus"))
         is_subscribed = membership_status == "CURRENT_MEMBER"
@@ -1864,7 +1984,7 @@ async def check_cookie_async(payload: CookieCheckRequest) -> CookieCheckResponse
             }
 
         span.set_attribute("valid_cookie", True)
-        return CookieCheckResponse(
+        _async_ok_resp = CookieCheckResponse(
             ok=True,
             valid_cookie=True,
             is_subscribed=is_subscribed,
@@ -1881,6 +2001,8 @@ async def check_cookie_async(payload: CookieCheckRequest) -> CookieCheckResponse
             proxy_used=last_proxy_url,
             proxies_tried=proxies_tried,
         )
+        _async_ok_resp.status = _derive_status(_async_ok_resp)
+        return _async_ok_resp
 
 
 @app.post("/check-cookie", response_model=CookieCheckResponse)
@@ -2031,6 +2153,8 @@ def _get_login_link_sync(payload: LoginCookieRequest) -> LoginLinkResponse:
             active_device=active_device,
             tv_activation_ok=False,
             retry_login_TV=False,
+            status="UNKNOWN",
+            tv_activation=_build_tv_activation(active_device, False, payload.TV_code),
         )
 
     cookie_check = _check_cookie_sync(
@@ -2049,6 +2173,8 @@ def _get_login_link_sync(payload: LoginCookieRequest) -> LoginLinkResponse:
             cookie_header=cookie_header,
             cookies=cookie_dict,
             active_device=active_device,
+            status=_derive_status(cookie_check),
+            tv_activation=_build_tv_activation(active_device, False, payload.TV_code),
         )
 
     print('Cookie is valid, account info:', cookie_check.info_fields)
@@ -2062,6 +2188,8 @@ def _get_login_link_sync(payload: LoginCookieRequest) -> LoginLinkResponse:
             cookies=cookie_dict,
             active_device=active_device,
             info_fields=cookie_check.info_fields,
+            status="LOCKED",
+            tv_activation=_build_tv_activation(active_device, False, payload.TV_code),
         )
 
     if active_device != 'tv':
@@ -2081,6 +2209,10 @@ def _get_login_link_sync(payload: LoginCookieRequest) -> LoginLinkResponse:
                 cookie_header=cookie_header,
                 cookies=cookie_dict,
                 active_device=active_device,
+                # Cookie itself was fine — surface the underlying alive-check
+                # verdict so the FE knows to show the status card and skip the
+                # "account died" banner. Downstream sees loginLink=null.
+                status=_derive_status(cookie_check),
             )
         has_nftoken = checker.has_usable_nftoken(nftoken_data)
         token_value = (nftoken_data or {}).get("token") if has_nftoken else None
@@ -2101,6 +2233,7 @@ def _get_login_link_sync(payload: LoginCookieRequest) -> LoginLinkResponse:
                 cookie_header=cookie_header,
                 cookies=cookie_dict,
                 active_device=active_device,
+                status=_derive_status(cookie_check),
             )
         expires_utc = (nftoken_data or {}).get("expires_at_utc") if has_nftoken else None
         return LoginLinkResponse(
@@ -2116,6 +2249,7 @@ def _get_login_link_sync(payload: LoginCookieRequest) -> LoginLinkResponse:
             nftoken_expires_at_unix=checker.get_nftoken_expiry_unix(expires_utc) if expires_utc else None,
             checked_at=int(time.time()),
             cache_hit=False,
+            status=_derive_status(cookie_check),
         )
     else:
         tv_activation_ok = None
@@ -2166,6 +2300,8 @@ def _get_login_link_sync(payload: LoginCookieRequest) -> LoginLinkResponse:
             nftoken_expires_at_unix=checker.get_nftoken_expiry_unix(expires_utc) if expires_utc else None,
             checked_at=int(time.time()),
             cache_hit=False,
+            status=_derive_status(cookie_check),
+            tv_activation=_build_tv_activation(active_device, tv_activation_ok, payload.TV_code),
         )
 
 
@@ -2190,6 +2326,8 @@ async def _get_login_link_async(payload: LoginCookieRequest) -> LoginLinkRespons
             retry_login_TV=False,
             checked_at=int(time.time()),
             cache_hit=False,
+            status="UNKNOWN",
+            tv_activation=_build_tv_activation(active_device, False, payload.TV_code),
         )
 
     now = int(time.time())
@@ -2212,6 +2350,9 @@ async def _get_login_link_async(payload: LoginCookieRequest) -> LoginLinkRespons
             proxy_source="cache",
             proxy_used=None,
             proxies_tried=0,
+            # Freshness contract: caller asserted cookie is fresh AND valid,
+            # so LIVE is the correct short-circuit verdict per Spec 2.
+            status="LIVE",
         )
         checked_at = int(payload.cookie_last_checked_at)
         cache_hit = True
@@ -2237,6 +2378,8 @@ async def _get_login_link_async(payload: LoginCookieRequest) -> LoginLinkRespons
             active_device=active_device,
             checked_at=checked_at,
             cache_hit=cache_hit,
+            status=_derive_status(cookie_check),
+            tv_activation=_build_tv_activation(active_device, False, payload.TV_code),
         )
 
     if cookie_check.info_fields and cookie_check.info_fields.get("hold_status") == "Yes":
@@ -2251,6 +2394,8 @@ async def _get_login_link_async(payload: LoginCookieRequest) -> LoginLinkRespons
             info_fields=cookie_check.info_fields,
             checked_at=checked_at,
             cache_hit=cache_hit,
+            status="LOCKED",
+            tv_activation=_build_tv_activation(active_device, False, payload.TV_code),
         )
 
     if active_device != "tv":
@@ -2278,6 +2423,8 @@ async def _get_login_link_async(payload: LoginCookieRequest) -> LoginLinkRespons
                 active_device=active_device,
                 checked_at=checked_at,
                 cache_hit=cache_hit,
+                # Cookie itself was fine — surface underlying alive-check verdict.
+                status=_derive_status(cookie_check),
             )
         has_nftoken = checker.has_usable_nftoken(nftoken_data)
         token_value = (nftoken_data or {}).get("token") if has_nftoken else None
@@ -2299,6 +2446,7 @@ async def _get_login_link_async(payload: LoginCookieRequest) -> LoginLinkRespons
                 active_device=active_device,
                 checked_at=checked_at,
                 cache_hit=cache_hit,
+                status=_derive_status(cookie_check),
             )
         expires_utc = (nftoken_data or {}).get("expires_at_utc") if has_nftoken else None
         return LoginLinkResponse(
@@ -2314,6 +2462,7 @@ async def _get_login_link_async(payload: LoginCookieRequest) -> LoginLinkRespons
             nftoken_expires_at_unix=checker.get_nftoken_expiry_unix(expires_utc) if expires_utc else None,
             checked_at=checked_at,
             cache_hit=cache_hit,
+            status=_derive_status(cookie_check),
         )
 
     # active_device == "tv"
@@ -2377,6 +2526,8 @@ async def _get_login_link_async(payload: LoginCookieRequest) -> LoginLinkRespons
         nftoken_expires_at_unix=checker.get_nftoken_expiry_unix(expires_utc) if expires_utc else None,
         checked_at=checked_at,
         cache_hit=cache_hit,
+        status=_derive_status(cookie_check),
+        tv_activation=_build_tv_activation(active_device, tv_activation_ok, payload.TV_code),
     )
 
 
