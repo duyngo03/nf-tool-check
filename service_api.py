@@ -402,6 +402,13 @@ class LoginLinkResponse(BaseModel):
     cookies: Optional[Dict[str, str]] = None
     info_fields: Optional[Dict[str, str]] = None
     active_device: Optional[str] = None
+    # Spec 3 deep-link contract: for active_device='mobile', this URL is the
+    # https://netflix.com/unsupported?nftoken=... form, designed for iOS
+    # Universal Link (netflix.com is claimed by the Netflix iOS app) and for
+    # Android intent:// wrapping (com.netflix.mediaclient). Callers should
+    # PREFER short-token wrapping via BE (see /api/active-code/redirect) so
+    # the raw NFToken never lands in the user's clipboard or browser history
+    # — see NGK-005.
     login_link: Optional[str] = None
     tv_activation_ok: Optional[bool] = None
     nftoken_expires_at_utc: Optional[str] = None
