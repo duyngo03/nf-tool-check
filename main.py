@@ -2103,13 +2103,21 @@ def build_nftoken_links(token, mode):
     if not normalized_token or normalized_mode == "false":
         return []
 
+    # Mobile must use the SAME /?nftoken= form as PC. On iOS this redeems the
+    # session in Safari and Netflix serves the "Netflix is better with the app"
+    # page whose "Open app" button hands the login into the native app. The old
+    # /unsupported?nftoken= form 302s to /login and never reaches that page
+    # (Netflix's iOS AASA excludes every auth route, /unsupported included, from
+    # the app's universal links). Android's FE builder re-derives its own
+    # /app?...oauth_2_via_browser handoff from the nftoken regardless.
+    pc_url = f"https://netflix.com/?nftoken={normalized_token}"
     if normalized_mode == "pc":
-        return [("🖥️ PC Login", f"https://netflix.com/?nftoken={normalized_token}")]
+        return [("🖥️ PC Login", pc_url)]
     if normalized_mode == "mobile":
-        return [("📱 Phone Login", f"https://netflix.com/unsupported?nftoken={normalized_token}")]
+        return [("📱 Phone Login", pc_url)]
     return [
-        ("🖥️ PC Login", f"https://netflix.com/?nftoken={normalized_token}"),
-        ("📱 Phone Login", f"https://netflix.com/unsupported?nftoken={normalized_token}"),
+        ("🖥️ PC Login", pc_url),
+        ("📱 Phone Login", pc_url),
     ]
 
 

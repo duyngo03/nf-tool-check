@@ -78,7 +78,9 @@ class _Settings:
 
     @property
     def TV_HTTP_MODE(self) -> bool:
-        return _env_bool("TV_HTTP_MODE", False)
+        # Default ON: TV activation runs as pure HTTP (no Chrome/Selenium).
+        # Set TV_HTTP_MODE=false to fall back to the Selenium emulator.
+        return _env_bool("TV_HTTP_MODE", True)
 
     @property
     def FRESHNESS_CONTRACT_ENABLED(self) -> bool:
@@ -402,6 +404,16 @@ class LoginLinkResponse(BaseModel):
     cookies: Optional[Dict[str, str]] = None
     info_fields: Optional[Dict[str, str]] = None
     active_device: Optional[str] = None
+    # Spec 3 deep-link contract: for active_device='mobile', this URL is the
+    # https://netflix.com/?nftoken=... form (SAME as PC). On iOS Safari redeems
+    # the session and Netflix serves the "better with the app" page whose
+    # "Open app" button hands login into the native app; on Android the FE/BE
+    # re-wrap the nftoken into the /app?...oauth_2_via_browser handoff and an
+    # intent:// (com.netflix.mediaclient). NOTE: the older /unsupported?nftoken=
+    # form was a dead end (302s to /login, never opens the app) — do not restore
+    # it. Callers should PREFER short-token wrapping via BE (see
+    # /api/active-code/redirect) so the raw NFToken never lands in the user's
+    # clipboard or browser history — see NGK-005.
     login_link: Optional[str] = None
     tv_activation_ok: Optional[bool] = None
     nftoken_expires_at_utc: Optional[str] = None
@@ -767,6 +779,25 @@ def _build_proxies(proxy_url: Optional[str]) -> Optional[Dict[str, str]]:
         return None
     return {"http": proxy_url, "https": proxy_url}
 
+_JS_HEX_ESCAPE = re.compile(r"\\x([0-9a-fA-F]{2})")
+
+
+def _js_str(value: str) -> str:
+    """Decode Netflix's inline-JSON escapes: \\/ -> / and every \\xNN -> its byte.
+
+    The authURL Netflix embeds in /tv2 JSON escapes bytes as \\xNN (e.g. base64
+    padding '==' becomes '\\x3D\\x3D', '/' becomes '\\x2F'). If we POST the raw
+    escaped string, Netflix silently rejects the CSRF token: HTTP 200 with a
+    fresh /tv2 page and no error, which callers misread as "wrong TV code".
+    Decoding here is what makes the pure-HTTP TV login work without Chrome.
+    """
+    text = str(value or "")
+    if not text:
+        return ""
+    text = text.replace(r"\/", "/")
+    return _JS_HEX_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
+
+
 def _fetch_auth_url(cookie_header: str, proxies: Optional[Dict[str, str]], timeout: int = 15) -> str:
     """GET trang /tv2 để lấy authURL động từ HTML."""
     headers = {**REQUEST_HEADERS_BASE, "Cookie": cookie_header}
@@ -786,7 +817,7 @@ def _fetch_auth_url(cookie_header: str, proxies: Optional[Dict[str, str]], timeo
         response.text,
     )
     if match:
-        auth_url = next(g for g in match.groups() if g is not None)
+        auth_url = _js_str(next(g for g in match.groups() if g is not None))
         print(
             "[DEBUG] tv2 GET authURL found "
             f"status={response.status_code} url={response.url} html_len={len(response.text or '')}"
@@ -869,14 +900,20 @@ def login_netflix_tv(tv_code: str, cookie_header: str, proxy_url: Optional[str] 
         if not html:
             html = response.content.decode("utf-8", errors="ignore")
         soup = BeautifulSoup(html, "html.parser")
+        active_mode = _tv_active_mode(html)
+
+        if _is_tv_success_path(response.url) or active_mode == "tvLoginSuccess" or _is_login_success(soup):
+            print("TV login successful")
+            return True, "Login TV SUCCESS", False
+
         validate_message = _netflix_validate_tv_code_message(soup)
         if validate_message:
             print("Netflix validation message:", validate_message)
             return False, validate_message, False
 
-        if _is_login_success(soup):
-            print("TV login successful")
-            return True, "Login TV SUCCESS", False
+        # Still on the code-entry page => the 8-digit TV code was wrong/expired.
+        if active_mode == "enterTvLoginRendezvousCode":
+            return False, "Mã TV sai hoặc đã hết hạn. Lấy mã MỚI trên TV rồi thử lại.", False
 
         print("TV login failed, extracting reason...")
         html_path, meta_path = _dump_debug_response(
@@ -941,6 +978,26 @@ def _is_tv_login_success_url(url: str) -> bool:
 
     path = re.sub(r"/+", "/", parsed.path or "/").rstrip("/").lower()
     return path == "/loginlinksuccess" or path.endswith("/loginlinksuccess")
+
+
+def _tv_active_mode(html: str) -> str:
+    """Current flow mode from the /tv2 tracking JSON.
+
+    After a POST: 'tvLoginSuccess' => the TV is signed in; still
+    'enterTvLoginRendezvousCode' => Netflix re-rendered the code page, i.e. the
+    8-digit code was wrong or expired. Verified against real captures in
+    tool-login-tv-http.
+    """
+    match = re.search(
+        r'"trackingInfo"\s*:\s*\{\s*"flow"\s*:\s*"[^"]*"\s*,\s*"mode"\s*:\s*"([^"]+)"',
+        html or "",
+    )
+    return match.group(1) if match else ""
+
+
+def _is_tv_success_path(url: str) -> bool:
+    path = re.sub(r"/+", "/", (urlparse(str(url or "")).path or "")).lower()
+    return any(seg in path for seg in ("/tv/out/success", "/tv/in/success", "/loginlinksuccess"))
 
 
 def _netflix_validate_tv_code_message(soup: BeautifulSoup) -> Optional[str]:
@@ -2058,7 +2115,7 @@ async def _fetch_auth_url_async(
         response.text,
     )
     if match:
-        return next(g for g in match.groups() if g is not None)
+        return _js_str(next(g for g in match.groups() if g is not None))
     raise ValueError("Không tìm thấy authURL trong trang Netflix TV. Cookie có thể đã hết hạn.")
 
 
@@ -2122,11 +2179,19 @@ async def login_netflix_tv_async(
     try:
         html = response.text or ""
         soup = BeautifulSoup(html, "html.parser")
+        active_mode = _tv_active_mode(html)
+
+        if _is_tv_success_path(str(response.url)) or active_mode == "tvLoginSuccess" or _is_login_success(soup):
+            return True, "Login TV SUCCESS", False
+
         validate_message = _netflix_validate_tv_code_message(soup)
         if validate_message:
             return False, validate_message, False
-        if _is_login_success(soup):
-            return True, "Login TV SUCCESS", False
+
+        # Still on the code-entry page => the 8-digit TV code was wrong/expired.
+        if active_mode == "enterTvLoginRendezvousCode":
+            return False, "Mã TV sai hoặc đã hết hạn. Lấy mã MỚI trên TV rồi thử lại.", False
+
         reason = _detect_tv_code_form_reason(soup) or _extract_error_reason(html)
         return False, reason, True
     except Exception as exc:
@@ -2216,8 +2281,9 @@ def _get_login_link_sync(payload: LoginCookieRequest) -> LoginLinkResponse:
             )
         has_nftoken = checker.has_usable_nftoken(nftoken_data)
         token_value = (nftoken_data or {}).get("token") if has_nftoken else None
-        # NGK bug fix: use build_nftoken_links so mobile devices get the
-        # /unsupported?nftoken= form, not the same URL as PC.
+        # mobile and pc both build /?nftoken= (see build_nftoken_links). The
+        # /unsupported form was dropped — it 302s to /login on iOS and never
+        # reaches the "Open app" interstitial that hands login into the app.
         link_pairs = checker.build_nftoken_links(
             token_value,
             mode="mobile" if active_device == "mobile" else "pc",
@@ -2270,6 +2336,13 @@ def _get_login_link_sync(payload: LoginCookieRequest) -> LoginLinkResponse:
             tv_activation_ok = False
             tv_activation_reason = nftoken_error or "Failed to generate login link"
             is_retry_login_TV = True
+        elif settings.TV_HTTP_MODE:
+            print("Start login TV over pure HTTP ...")
+            tv_activation_ok, tv_activation_reason, is_retry_login_TV = login_netflix_tv(
+                tv_code=payload.TV_code,
+                cookie_header=cookie_header,
+                proxy_url=cookie_check.proxy_used,
+            )
         else:
             print("Start login TV with Selenium ...")
             tv_activation_ok, tv_activation_reason, is_retry_login_TV = _activate_tv_code_with_selenium(
@@ -2428,7 +2501,8 @@ async def _get_login_link_async(payload: LoginCookieRequest) -> LoginLinkRespons
             )
         has_nftoken = checker.has_usable_nftoken(nftoken_data)
         token_value = (nftoken_data or {}).get("token") if has_nftoken else None
-        # Bug fix: mobile builds /unsupported?nftoken=; pc keeps /?nftoken=.
+        # mobile and pc both build /?nftoken= now — see build_nftoken_links for
+        # why /unsupported was dropped (it never reached the iOS "Open app" page).
         link_pairs = checker.build_nftoken_links(
             token_value,
             mode="mobile" if active_device == "mobile" else "pc",
