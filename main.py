@@ -1889,6 +1889,164 @@ def create_nftoken(cookie_dict, attempts=1, proxy=None, timeout=30):
     return None, last_error
 
 
+async def create_nftoken_async(client, cookie_dict, attempts=1, proxy=None, timeout=30):
+    """Async httpx port of create_nftoken.
+
+    Uses the shared httpx.AsyncClient (`client`) for the iOS FTL call and a
+    short-lived proxied client only when a proxy is supplied. Signature mirrors
+    the sync version so callers can swap trivially.
+    """
+    import httpx as _httpx  # local import keeps main.py optional-import safe
+
+    netflix_id = decode_netflix_value(cookie_dict.get("NetflixId"))
+    secure_netflix_id = decode_netflix_value(cookie_dict.get("SecureNetflixId"))
+    if not netflix_id or not secure_netflix_id:
+        return None, "Missing required cookies for NFToken"
+
+    netflix_id = unquote(netflix_id)
+    secure_netflix_id = unquote(secure_netflix_id)
+
+    proxy_url = None
+    if proxy:
+        if isinstance(proxy, dict):
+            proxy_url = proxy.get("https") or proxy.get("http")
+        else:
+            proxy_url = str(proxy)
+
+    headers = dict(NFTOKEN_HEADERS)
+    headers["Cookie"] = (
+        f"NetflixId={netflix_id}; "
+        f"SecureNetflixId={secure_netflix_id}"
+    )
+
+    try:
+        attempts = max(1, int(attempts))
+        timeout = max(1, int(timeout))
+    except Exception:
+        attempts = 1
+        timeout = 30
+
+    verify_env = os.environ.get("CHECKER_HTTPS_VERIFY", "true").lower() != "false"
+    http2_env = os.environ.get("CHECKER_HTTP2", "true").lower() != "false"
+
+    last_error = "NFToken API error"
+
+    async def _do_get(request_headers):
+        if proxy_url:
+            async with _httpx.AsyncClient(
+                proxy=proxy_url,
+                verify=verify_env,
+                http2=http2_env,
+                follow_redirects=False,
+                timeout=timeout,
+                trust_env=False,
+            ) as proxied:
+                return await proxied.get(
+                    NFTOKEN_API_URL,
+                    params=NFTOKEN_QUERY_PARAMS,
+                    headers=request_headers,
+                )
+        return await client.get(
+            NFTOKEN_API_URL,
+            params=NFTOKEN_QUERY_PARAMS,
+            headers=request_headers,
+            timeout=timeout,
+        )
+
+    async def _do_android_post():
+        payload = {
+            "operationName": "CreateAutoLoginToken",
+            "variables": {"scope": "WEBVIEW_MOBILE_STREAMING"},
+            "extensions": {
+                "persistedQuery": {
+                    "version": 102,
+                    "id": "76e97129-f4b5-41a0-a73c-12e674896849",
+                }
+            },
+        }
+        cookies = {"NetflixId": netflix_id, "SecureNetflixId": secure_netflix_id}
+        request_headers = {
+            "User-Agent": NFTOKEN_ANDROID_USER_AGENT,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        if proxy_url:
+            async with _httpx.AsyncClient(
+                proxy=proxy_url,
+                verify=verify_env,
+                http2=http2_env,
+                follow_redirects=False,
+                timeout=timeout,
+                trust_env=False,
+            ) as proxied:
+                return await proxied.post(
+                    "https://android13.prod.ftl.netflix.com/graphql",
+                    json=payload,
+                    headers=request_headers,
+                    cookies=cookies,
+                )
+        return await client.post(
+            "https://android13.prod.ftl.netflix.com/graphql",
+            json=payload,
+            headers=request_headers,
+            cookies=cookies,
+            timeout=timeout,
+        )
+
+    for attempt_index in range(attempts):
+        try:
+            attempt_headers = dict(headers)
+            attempt_headers["x-netflix.request.attempt"] = str(attempt_index + 1)
+            response = await _do_get(attempt_headers)
+            if response.status_code == 200:
+                try:
+                    data = response.json()
+                except Exception:
+                    data = {}
+                token_data = (
+                    (((data.get("value") or {}).get("account") or {}).get("token") or {}).get("default")
+                    or {}
+                )
+                token = decode_netflix_value(token_data.get("token"))
+                expires = token_data.get("expires")
+                if token:
+                    return {
+                        "token": token,
+                        "expires_at_utc": get_nftoken_expiry_utc(expires),
+                    }, None
+
+                last_error = "Token missing in response"
+            else:
+                r2 = await _do_android_post()
+                if r2.status_code == 200:
+                    try:
+                        d = r2.json()
+                    except Exception:
+                        d = {}
+                    tok = (d.get("data") or {}).get("createAutoLoginToken")
+                    if isinstance(tok, dict):
+                        tok = tok.get("token")
+                    tok = decode_netflix_value(tok)
+                    if tok:
+                        return {
+                            "token": tok,
+                            "expires_at_utc": get_nftoken_expiry_utc(),
+                        }, None
+                    last_error = "Token missing in Android NFToken fallback response"
+                else:
+                    last_error = f"Android NFToken fallback returned HTTP {r2.status_code}"
+
+        except _httpx.TimeoutException:
+            last_error = "timeout"
+        except _httpx.ProxyError:
+            last_error = "proxy error"
+        except _httpx.HTTPError:
+            last_error = "NFToken API error"
+        except Exception:
+            last_error = "NFToken API error"
+    return None, last_error
+
+
 def get_nftoken_mode(config):
     raw_value = config.get("nftoken", False)
     if isinstance(raw_value, bool):
@@ -2786,6 +2944,110 @@ def get_account_page(session, proxy=None, request_timeout=15, fallback_account_p
         return response.text, response.status_code, merge_info(primary_info, fallback_info)
 
     return response.text, response.status_code, None
+
+
+async def get_account_page_async(
+    client,
+    cookie_dict,
+    proxy=None,
+    request_timeout=15,
+    fallback_account_page=False,
+):
+    """Async httpx port of get_account_page.
+
+    Uses a shared httpx.AsyncClient (`client`) and takes a cookie dict directly
+    so callers don't have to construct a requests.Session. `proxy` accepts the
+    same shape as the sync path (either a proxy URL string or a
+    {"http": ..., "https": ...} mapping).
+    """
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept-Encoding": "identity",
+    }
+
+    proxy_url = None
+    if proxy:
+        if isinstance(proxy, dict):
+            proxy_url = proxy.get("https") or proxy.get("http")
+        else:
+            proxy_url = str(proxy)
+
+    request_kwargs = {
+        "headers": headers,
+        "cookies": cookie_dict or {},
+        "timeout": request_timeout,
+    }
+    if proxy_url:
+        # httpx accepts proxy per-request only via a dedicated client, so build
+        # an ephemeral client just for the request when a proxy is supplied.
+        # verify/http2 mirror the shared client defaults; env flags flow via
+        # settings on the caller side (see service_api._httpx_verify).
+        import httpx as _httpx  # local import keeps main.py lazy on the dep
+        verify_env = os.environ.get("CHECKER_HTTPS_VERIFY", "true").lower() != "false"
+        http2_env = os.environ.get("CHECKER_HTTP2", "true").lower() != "false"
+        async with _httpx.AsyncClient(
+            proxy=proxy_url,
+            verify=verify_env,
+            http2=http2_env,
+            follow_redirects=True,
+            timeout=request_timeout,
+            trust_env=False,
+        ) as proxied:
+            membership_url = "https://www.netflix.com/account/membership"
+            response = await proxied.get(membership_url, **request_kwargs)
+    else:
+        membership_url = "https://www.netflix.com/account/membership"
+        # Shared client already has follow_redirects=False for consistency; for
+        # account pages we need to follow redirects, so pass an explicit flag.
+        response = await client.get(
+            membership_url,
+            follow_redirects=True,
+            **request_kwargs,
+        )
+
+    text = response.text or ""
+    status_code = response.status_code
+    if status_code == 200 and text:
+        primary_info = extract_info(text)
+        if not fallback_account_page or has_complete_account_info(primary_info):
+            return text, status_code, primary_info
+
+        fallback_info = None
+        try:
+            if proxy_url:
+                import httpx as _httpx
+                async with _httpx.AsyncClient(
+                    proxy=proxy_url,
+                    http2=True,
+                    follow_redirects=True,
+                    timeout=request_timeout,
+                    trust_env=False,
+                ) as proxied:
+                    fallback_response = await proxied.get(
+                        "https://www.netflix.com/YourAccount",
+                        headers=headers,
+                        cookies=cookie_dict or {},
+                        timeout=request_timeout,
+                    )
+            else:
+                fallback_response = await client.get(
+                    "https://www.netflix.com/YourAccount",
+                    headers=headers,
+                    cookies=cookie_dict or {},
+                    follow_redirects=True,
+                    timeout=request_timeout,
+                )
+            if fallback_response.status_code == 200 and (fallback_response.text or ""):
+                fallback_info = extract_info(fallback_response.text)
+        except Exception:
+            fallback_info = None
+        return text, status_code, merge_info(primary_info, fallback_info)
+
+    return text, status_code, None
 
 
 def print_status_message(status, cookie_file, country=None, plan=None, reason=None):

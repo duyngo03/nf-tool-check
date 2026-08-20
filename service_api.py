@@ -1,12 +1,24 @@
+import asyncio
+import functools as _functools
+
+# Python 3.8 compat: asyncio.to_thread was added in 3.9.
+if hasattr(asyncio, "to_thread"):
+    _to_thread = asyncio.to_thread
+else:
+    async def _to_thread(func, *args, **kwargs):
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, _functools.partial(func, *args, **kwargs))
 import html as html_lib
 import json
+import logging
 import re
 import os
 import tempfile
 import threading
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import time
 import zipfile
+from datetime import datetime
 from urllib.parse import urlparse
 import requests
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -19,9 +31,255 @@ except ImportError:
 
 import main as checker
 
+# httpx is a new hard dep introduced by Spec 1 (async path). Kept optional so
+# `python -c "import service_api"` still works in older envs — the async path
+# refuses to run without it, but the sync legacy path is unaffected.
+try:
+    import httpx
+except ImportError:  # pragma: no cover - environment probe
+    httpx = None  # type: ignore
+
+# APScheduler drives the ProxyScrape background refresh. Optional for the same
+# reason — falls back to sync inline behavior if the dep isn't installed yet.
+try:
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+except ImportError:  # pragma: no cover - environment probe
+    AsyncIOScheduler = None  # type: ignore
+
 
 if load_dotenv:
     load_dotenv()
+
+
+logger = logging.getLogger("nf_tool_check.service_api")
+
+
+# ---------------------------------------------------------------------------
+# Feature flags — every default is the OLD / SAFE behavior. Ops flips them
+# one at a time. Do NOT rename these; the names are the shared spec contract.
+# ---------------------------------------------------------------------------
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+class _Settings:
+    """Frozen-ish view of Spec 1 feature flags read from env at startup.
+
+    Values are re-read lazily on each access so tests / ops can flip an env
+    var without restarting the whole process during a rollout.
+    """
+
+    @property
+    def CHECKER_ASYNC_MODE(self) -> bool:
+        return _env_bool("CHECKER_ASYNC_MODE", False)
+
+    @property
+    def TV_HTTP_MODE(self) -> bool:
+        return _env_bool("TV_HTTP_MODE", False)
+
+    @property
+    def FRESHNESS_CONTRACT_ENABLED(self) -> bool:
+        return _env_bool("FRESHNESS_CONTRACT_ENABLED", False)
+
+    @property
+    def CHECKER_HTTPS_VERIFY(self) -> bool:
+        return _env_bool("CHECKER_HTTPS_VERIFY", True)
+
+    @property
+    def CHECKER_HTTP2(self) -> bool:
+        return _env_bool("CHECKER_HTTP2", True)
+
+    @property
+    def LOG_TOKENS(self) -> bool:
+        return _env_bool("LOG_TOKENS", False)
+
+    @property
+    def PROXYSCRAPE_REFRESH_SEC(self) -> int:
+        try:
+            return max(30, int(os.getenv("PROXYSCRAPE_REFRESH_SEC", "300")))
+        except (TypeError, ValueError):
+            return 300
+
+
+settings = _Settings()
+
+
+def _log_or_print_token(kind: str, token: Optional[str]) -> None:
+    """Gate raw token output behind LOG_TOKENS. Default is the redacted line."""
+    if settings.LOG_TOKENS:
+        print(f"{kind}: {token}")
+        return
+    token_str = str(token or "")
+    logger.info(
+        "%s generated, length=%d, prefix=%s...",
+        kind,
+        len(token_str),
+        token_str[:8] if token_str else "",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shared async httpx client — created lazily on first use so importing this
+# module (e.g. `python -c "import service_api"`) doesn't require httpx.
+# ---------------------------------------------------------------------------
+_httpx_client: "Optional[httpx.AsyncClient]" = None
+_httpx_client_lock = asyncio.Lock()
+
+
+async def get_httpx() -> "httpx.AsyncClient":
+    """Return the process-wide shared httpx.AsyncClient, building it lazily."""
+    global _httpx_client
+    if httpx is None:
+        raise RuntimeError("httpx is not installed; async checker path unavailable")
+    if _httpx_client is not None:
+        return _httpx_client
+    async with _httpx_client_lock:
+        if _httpx_client is None:
+            _httpx_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(
+                    connect=5.0, read=15.0, write=5.0, pool=5.0
+                ),
+                limits=httpx.Limits(
+                    max_connections=100,
+                    max_keepalive_connections=20,
+                    keepalive_expiry=30.0,
+                ),
+                verify=settings.CHECKER_HTTPS_VERIFY,
+                http2=settings.CHECKER_HTTP2,
+                follow_redirects=False,
+                trust_env=False,
+            )
+    return _httpx_client
+
+
+# ---------------------------------------------------------------------------
+# ProxyScrape background pool — refreshed every PROXYSCRAPE_REFRESH_SEC by
+# AsyncIOScheduler. The request path only reads from _proxy_pool; no more
+# 20-second inline HTTP fetch on the hot login-link path.
+# ---------------------------------------------------------------------------
+_proxy_pool: List[Dict[str, str]] = []
+_proxy_pool_lock = asyncio.Lock()
+_proxy_scheduler: "Optional[AsyncIOScheduler]" = None
+
+
+async def _refresh_proxy_pool() -> None:
+    """Fetch ProxyScrape and swap into the module-level pool under a lock."""
+    if httpx is None:
+        logger.warning("httpx not available; skipping proxy refresh")
+        return
+    try:
+        async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
+            response = await client.get(FALLBACK_PROXY_LIST_URL)
+    except Exception as exc:  # network / DNS — keep the old pool
+        logger.warning("ProxyScrape refresh failed: %s", exc)
+        return
+    if response.status_code != 200 or not response.text:
+        logger.warning(
+            "ProxyScrape refresh returned status=%s len=%s",
+            response.status_code,
+            len(response.text or ""),
+        )
+        return
+    parsed = []
+    for line in response.text.splitlines():
+        proxy = checker._parse_proxy_line(line)
+        if not proxy:
+            continue
+        # httpx AsyncClient only natively speaks http/https/socks5 (socks5 via socksio).
+        # ProxyScrape returns socks4/socks5/http; drop socks4 to avoid runtime ValueError.
+        scheme = ""
+        proxy_url = proxy.get("http") or proxy.get("https") or ""
+        if "://" in proxy_url:
+            scheme = proxy_url.split("://", 1)[0].lower()
+        if scheme in {"http", "https", "socks5", "socks5h"}:
+            parsed.append(proxy)
+    deduped = _dedupe_proxies(parsed)
+    async with _proxy_pool_lock:
+        _proxy_pool.clear()
+        _proxy_pool.extend(deduped)
+    logger.info("ProxyScrape pool refreshed: %d proxies", len(deduped))
+
+
+async def _snapshot_proxy_pool() -> List[Dict[str, str]]:
+    async with _proxy_pool_lock:
+        return list(_proxy_pool)
+
+
+# ---------------------------------------------------------------------------
+# OpenTelemetry — OTLP HTTP exporter to env OTEL_EXPORTER_OTLP_ENDPOINT.
+# Optional import so the module still loads without OTel deps installed.
+# ---------------------------------------------------------------------------
+_otel_initialized = False
+_tracer = None
+
+
+def _init_otel() -> None:
+    """Wire OTLP HTTP tracing + FastAPI/httpx auto-instrumentation once."""
+    global _otel_initialized, _tracer
+    if _otel_initialized:
+        return
+    try:
+        from opentelemetry import trace
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+            OTLPSpanExporter,
+        )
+        from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+        from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+    except ImportError as exc:
+        logger.warning("OpenTelemetry deps missing; tracing disabled: %s", exc)
+        _otel_initialized = True
+        return
+
+    endpoint = os.getenv(
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "http://otel-collector:4318/v1/traces",
+    )
+    service_name = os.getenv("OTEL_SERVICE_NAME", "nf-tool-check")
+
+    provider = TracerProvider(
+        resource=Resource.create({"service.name": service_name})
+    )
+    provider.add_span_processor(
+        BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint))
+    )
+    trace.set_tracer_provider(provider)
+    _tracer = trace.get_tracer("nf_tool_check")
+
+    try:
+        FastAPIInstrumentor.instrument_app(app)
+    except Exception as exc:  # already-instrumented in some envs
+        logger.warning("FastAPI OTel instrument failed: %s", exc)
+    try:
+        HTTPXClientInstrumentor().instrument()
+    except Exception as exc:
+        logger.warning("HTTPX OTel instrument failed: %s", exc)
+
+    _otel_initialized = True
+
+
+class _NullSpan:
+    """No-op context manager used when OTel is unavailable."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def set_attribute(self, *_a, **_kw) -> None:  # noqa: D401
+        pass
+
+
+def _span(name: str):
+    if _tracer is None:
+        return _NullSpan()
+    return _tracer.start_as_current_span(name)
 
 
 FALLBACK_PROXY_LIST_URL = (
@@ -94,6 +352,20 @@ class LoginCookieRequest(BaseModel):
         description="Required when active_device is tv. Must be 8 numeric digits.",
     )
 
+    # Spec 1 additive fields (backward-compatible). If both are set and the
+    # freshness window has not elapsed, the checker skips the account-page
+    # fetch and returns cache_hit=true.
+    min_freshness_seconds: int = Field(
+        default=0,
+        ge=0,
+        le=86400,
+        description="Skip inline check_cookie if the caller's cached cookie check is fresher than this.",
+    )
+    cookie_last_checked_at: Optional[int] = Field(
+        default=None,
+        description="Unix timestamp of the caller's last cookie check.",
+    )
+
 
 class CookieCheckResponse(BaseModel):
     ok: bool
@@ -126,12 +398,66 @@ class LoginLinkResponse(BaseModel):
     nftoken_expires_at_utc: Optional[str] = None
     retry_login_TV: Optional[bool] = None
 
+    # Spec 1 additive fields. `checked_at` is always populated going forward.
+    checked_at: Optional[int] = Field(
+        default=None,
+        description="Unix ts of the cookie check that produced this response.",
+    )
+    cache_hit: bool = Field(
+        default=False,
+        description="True when the checker honored the caller's freshness contract and skipped check_cookie.",
+    )
+    nftoken_expires_at_unix: Optional[int] = Field(
+        default=None,
+        description="Unix-ts twin of nftoken_expires_at_utc for machine consumers.",
+    )
+
 
 app = FastAPI(
     title="Netflix Cookie Checker Service",
     version="1.0.0",
     description="API wrapper for cookie validation and NFToken generation.",
 )
+
+
+@app.on_event("startup")
+async def _on_startup() -> None:
+    """Wire OTel, start the ProxyScrape refresh scheduler, kick a boot fetch."""
+    global _proxy_scheduler
+    _init_otel()
+
+    if AsyncIOScheduler is None:
+        logger.warning("apscheduler missing; proxy pool will stay empty")
+        return
+
+    _proxy_scheduler = AsyncIOScheduler()
+    _proxy_scheduler.add_job(
+        _refresh_proxy_pool,
+        "interval",
+        seconds=settings.PROXYSCRAPE_REFRESH_SEC,
+        next_run_time=datetime.utcnow(),  # kick one refresh at boot
+        id="proxyscrape_refresh",
+        replace_existing=True,
+    )
+    _proxy_scheduler.start()
+
+
+@app.on_event("shutdown")
+async def _on_shutdown() -> None:
+    """Aclose the shared httpx client and stop the scheduler cleanly."""
+    global _httpx_client, _proxy_scheduler
+    if _proxy_scheduler is not None:
+        try:
+            _proxy_scheduler.shutdown(wait=False)
+        except Exception as exc:  # pragma: no cover - shutdown best effort
+            logger.warning("scheduler shutdown failed: %s", exc)
+        _proxy_scheduler = None
+    if _httpx_client is not None:
+        try:
+            await _httpx_client.aclose()
+        except Exception as exc:  # pragma: no cover
+            logger.warning("httpx aclose failed: %s", exc)
+        _httpx_client = None
 
 
 def _get_expected_api_token() -> str:
@@ -1233,9 +1559,9 @@ def health(_: None = Depends(require_api_token)) -> Dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/check-cookie", response_model=CookieCheckResponse)
-def check_cookie(payload: CookieCheckRequest, _: None = Depends(require_api_token)) -> CookieCheckResponse:
-    # print('Start cookie check with payload:', payload)
+def _check_cookie_sync(payload: CookieCheckRequest) -> CookieCheckResponse:
+    """Original sync cookie-check body. Kept intact for CHECKER_ASYNC_MODE=false
+    and for the sync /login-link dispatcher below."""
     print("Start processing cookie check request...")
     cookie_dict = _extract_cookie_dict(payload.cookies)
     cookie_header = _build_cookie_header(cookie_dict)
@@ -1266,7 +1592,9 @@ def check_cookie(payload: CookieCheckRequest, _: None = Depends(require_api_toke
             proxies_tried,
         ) = _run_account_request_with_proxy_pool(session, proxy_pool)
 
-        # If local/request proxies fail due proxy/network/retryable errors, fetch fresh fallback proxies.
+        # If local/request proxies fail due proxy/network/retryable errors,
+        # fetch fresh fallback proxies. Sync path only — the async path uses
+        # the background-refreshed _proxy_pool instead.
         if (
             not response_text
             and (status_code in RETRYABLE_STATUS_CODES or request_reason in {"timeout", "proxy error", "request error", None})
@@ -1354,9 +1682,340 @@ def check_cookie(payload: CookieCheckRequest, _: None = Depends(require_api_toke
     )
 
 
-@app.post("/login-link", response_model=LoginLinkResponse)
-def get_login_link(payload: LoginCookieRequest, _: None = Depends(require_api_token)) -> LoginLinkResponse:
-    # print('Received login link request with payload:', payload)
+# ---------------------------------------------------------------------------
+# Async cookie-check path (CHECKER_ASYNC_MODE=true). Uses the shared httpx
+# client and the background-refreshed ProxyScrape pool — no inline 20s fetch.
+# ---------------------------------------------------------------------------
+async def _run_account_request_with_proxy_pool_async(
+    cookie_dict: Dict[str, str],
+    proxies: List[Dict[str, str]],
+) -> Tuple[Optional[str], Optional[int], Optional[Dict[str, str]], Optional[str], Optional[str], int]:
+    if httpx is None:
+        return None, None, None, "httpx unavailable", None, 0
+
+    client = await get_httpx()
+    response_text: Optional[str] = None
+    status_code: Optional[int] = None
+    extracted_info: Optional[Dict[str, str]] = None
+    last_reason: Optional[str] = None
+    last_proxy_url: Optional[str] = None
+    tried = 0
+
+    for proxy in proxies:
+        tried += 1
+        last_proxy_url = proxy.get("https") or proxy.get("http")
+        try:
+            response_text, status_code, extracted_info = await checker.get_account_page_async(
+                client,
+                cookie_dict,
+                proxy=proxy,
+            )
+        except httpx.TimeoutException:
+            last_reason = "timeout"
+            continue
+        except httpx.ProxyError:
+            last_reason = "proxy error"
+            continue
+        except httpx.HTTPError:
+            last_reason = "request error"
+            continue
+        except Exception as exc:
+            # Broad catch: proxy/transport-layer errors that aren't httpx-typed
+            # (socksio.ProtocolError, ValueError from unknown scheme, etc.).
+            # A bad free proxy must NEVER surface as 500 to the caller.
+            last_reason = f"proxy transport error: {type(exc).__name__}"
+            logger.warning("proxy %s transport error: %s", last_proxy_url, exc)
+            continue
+
+        if status_code == 200 and response_text:
+            return response_text, status_code, extracted_info, None, last_proxy_url, tried
+
+        if status_code in RETRYABLE_STATUS_CODES:
+            last_reason = checker.describe_http_error(status_code)
+            continue
+
+        return response_text, status_code, extracted_info, checker.describe_http_error(status_code), last_proxy_url, tried
+
+    return None, status_code, None, last_reason, last_proxy_url, tried
+
+
+async def check_cookie_async(payload: CookieCheckRequest) -> CookieCheckResponse:
+    """Async httpx port of the /check-cookie handler body.
+
+    Behavior mirrors _check_cookie_sync but never issues an inline ProxyScrape
+    fetch — instead it snapshots the background-refreshed _proxy_pool as the
+    "fallback" tier when no explicit proxy and no local proxies exist.
+    """
+    with _span("check_cookie_async") as span:
+        print("Start processing cookie check request (async)...")
+        cookie_dict = _extract_cookie_dict(payload.cookies)
+        cookie_header = _build_cookie_header(cookie_dict)
+        _validate_required_cookies(cookie_dict)
+
+        explicit_proxy = _resolve_proxy(payload.proxy)
+
+        # Tier 1: request-supplied proxy. Tier 2: local proxy file. Tier 3:
+        # background ProxyScrape pool.
+        if explicit_proxy:
+            proxy_pool, proxy_source = [explicit_proxy], "request"
+        else:
+            local_proxies = _dedupe_proxies(checker.load_proxies())
+            if local_proxies:
+                proxy_pool, proxy_source = local_proxies, "local"
+            else:
+                proxy_pool = await _snapshot_proxy_pool()
+                proxy_source = "fallback" if proxy_pool else "none"
+
+        fetched_fallback_after_failure = False
+        response_text = None
+        status_code = None
+        extracted_info = None
+        request_reason = None
+        last_proxy_url = None
+        proxies_tried = 0
+
+        if proxy_pool:
+            (
+                response_text,
+                status_code,
+                extracted_info,
+                request_reason,
+                last_proxy_url,
+                proxies_tried,
+            ) = await _run_account_request_with_proxy_pool_async(cookie_dict, proxy_pool)
+
+            if (
+                not response_text
+                and (
+                    status_code in RETRYABLE_STATUS_CODES
+                    or request_reason in {"timeout", "proxy error", "request error", None}
+                )
+                and proxy_source in {"local", "request"}
+            ):
+                fallback_pool = await _snapshot_proxy_pool()
+                if fallback_pool:
+                    fetched_fallback_after_failure = True
+                    (
+                        response_text,
+                        status_code,
+                        extracted_info,
+                        request_reason,
+                        last_proxy_url,
+                        fallback_tried,
+                    ) = await _run_account_request_with_proxy_pool_async(cookie_dict, fallback_pool)
+                    proxies_tried += fallback_tried
+                    proxy_source = "fallback"
+        else:
+            request_reason = "no proxy available"
+
+        final_proxy_source = "fallback" if fetched_fallback_after_failure else proxy_source
+        span.set_attribute("http.status_code", status_code or 0)
+        span.set_attribute("proxy.source", final_proxy_source)
+        span.set_attribute("attempt", proxies_tried)
+
+        if status_code != 200 or not response_text:
+            reason = request_reason or (
+                checker.describe_http_error(status_code) if status_code else "request failed"
+            )
+            if reason == "request failed" and not proxy_pool:
+                reason = "no proxy available"
+            span.set_attribute("valid_cookie", False)
+            return CookieCheckResponse(
+                ok=True,
+                valid_cookie=False,
+                is_subscribed=False,
+                status_code=status_code,
+                reason=reason,
+                cookie_header=cookie_header,
+                cookies=cookie_dict,
+                proxy_source=final_proxy_source,
+                proxy_used=last_proxy_url,
+                proxies_tried=proxies_tried,
+            )
+
+        info = extracted_info or checker.extract_info(response_text)
+        if not info or not info.get("countryOfSignup"):
+            span.set_attribute("valid_cookie", False)
+            return CookieCheckResponse(
+                ok=True,
+                valid_cookie=False,
+                is_subscribed=False,
+                status_code=status_code,
+                reason="incomplete account page",
+                cookie_header=cookie_header,
+                cookies=cookie_dict,
+                proxy_source=final_proxy_source,
+                proxy_used=last_proxy_url,
+                proxies_tried=proxies_tried,
+            )
+
+        membership_status = checker.decode_netflix_value(info.get("membershipStatus"))
+        is_subscribed = membership_status == "CURRENT_MEMBER"
+        plan_key, plan_name = checker.derive_plan_info(info, is_subscribed)
+        config, _ = checker.load_config()
+
+        info_fields = None
+        applied_txt_fields = None
+        if payload.include_config_info:
+            _info_lines, info_fields = _build_info_payload(config, info, is_subscribed)
+            applied_txt_fields = {
+                key: bool(value)
+                for key, value in (config.get("txt_fields") or {}).items()
+            }
+
+        span.set_attribute("valid_cookie", True)
+        return CookieCheckResponse(
+            ok=True,
+            valid_cookie=True,
+            is_subscribed=is_subscribed,
+            status_code=status_code,
+            membership_status=membership_status,
+            country=checker.decode_netflix_value(info.get("countryOfSignup")),
+            plan_key=plan_key,
+            plan_name=plan_name,
+            cookie_header=cookie_header,
+            cookies=cookie_dict,
+            info_fields=info_fields,
+            applied_txt_fields=applied_txt_fields,
+            proxy_source=final_proxy_source,
+            proxy_used=last_proxy_url,
+            proxies_tried=proxies_tried,
+        )
+
+
+@app.post("/check-cookie", response_model=CookieCheckResponse)
+async def check_cookie(
+    payload: CookieCheckRequest, _: None = Depends(require_api_token)
+) -> CookieCheckResponse:
+    """Async dispatcher. Falls through to the sync implementation when the
+    CHECKER_ASYNC_MODE flag is off or httpx is not installed."""
+    if settings.CHECKER_ASYNC_MODE and httpx is not None:
+        return await check_cookie_async(payload)
+    # Legacy sync path — run in the default executor so we don't block the loop.
+    return await _to_thread(_check_cookie_sync, payload)
+
+
+# ---------------------------------------------------------------------------
+# TV activation — async pure-HTTP port of login_netflix_tv (TV_HTTP_MODE=true).
+# ---------------------------------------------------------------------------
+async def _fetch_auth_url_async(
+    client: "httpx.AsyncClient",
+    cookie_header: str,
+    proxy_url: Optional[str],
+    timeout: float = 15.0,
+) -> str:
+    headers = {**REQUEST_HEADERS_BASE, "Cookie": cookie_header}
+    if proxy_url:
+        async with httpx.AsyncClient(
+            proxy=proxy_url,
+            verify=settings.CHECKER_HTTPS_VERIFY,
+            http2=settings.CHECKER_HTTP2,
+            follow_redirects=True,
+            timeout=timeout,
+            trust_env=False,
+        ) as proxied:
+            response = await proxied.get(TV2_URL, headers=headers)
+    else:
+        response = await client.get(
+            TV2_URL,
+            headers=headers,
+            follow_redirects=True,
+            timeout=timeout,
+        )
+    if response.status_code >= 400:
+        raise httpx.HTTPStatusError(
+            f"HTTP {response.status_code} fetching auth URL",
+            request=response.request,
+            response=response,
+        )
+    match = re.search(
+        r'"authURL"\s*:\s*"([^"]+)"'
+        r'|authURL=([^&"\'\\s]+)'
+        r'|name=["\']authURL["\'][^>]*value=["\']([^"\']+)["\']'
+        r'|value=["\']([^"\']+)["\'][^>]*name=["\']authURL["\']',
+        response.text,
+    )
+    if match:
+        return next(g for g in match.groups() if g is not None)
+    raise ValueError("Không tìm thấy authURL trong trang Netflix TV. Cookie có thể đã hết hạn.")
+
+
+async def login_netflix_tv_async(
+    tv_code: str,
+    cookie_header: str,
+    proxy_url: Optional[str] = None,
+) -> Tuple[bool, str, bool]:
+    """Async httpx port of login_netflix_tv. Same return contract:
+    (success, reason, retry-with-fresh-cookie).
+    """
+    if httpx is None:
+        return False, "httpx unavailable", True
+
+    tv_code = str(tv_code or "").strip()
+    if not re.fullmatch(r"\d{8}", tv_code):
+        return False, "TV_code must be exactly 8 numeric digits", False
+
+    client = await get_httpx()
+    try:
+        auth_url = await _fetch_auth_url_async(client, cookie_header, proxy_url)
+    except Exception as exc:
+        return False, f"Netflix error: {exc}", True
+
+    payload = {
+        "flow": "websiteSignUp",
+        "authURL": auth_url,
+        "flowMode": "enterTvLoginRendezvousCode",
+        "withFields": "tvLoginRendezvousCode,isTvUrl2",
+        "code": tv_code,
+        "tvLoginRendezvousCode": tv_code,
+        "isTvUrl2": "true",
+        "action": "nextAction",
+    }
+    headers = {**REQUEST_HEADERS_BASE, "Cookie": cookie_header}
+
+    try:
+        if proxy_url:
+            async with httpx.AsyncClient(
+                proxy=proxy_url,
+                verify=settings.CHECKER_HTTPS_VERIFY,
+                http2=settings.CHECKER_HTTP2,
+                follow_redirects=True,
+                timeout=15.0,
+                trust_env=False,
+            ) as proxied:
+                response = await proxied.post(TV2_URL, data=payload, headers=headers)
+        else:
+            response = await client.post(
+                TV2_URL,
+                data=payload,
+                headers=headers,
+                follow_redirects=True,
+                timeout=15.0,
+            )
+        if response.status_code >= 400:
+            return False, f"HTTP {response.status_code}", True
+    except httpx.HTTPError as exc:
+        return False, str(exc), True
+
+    try:
+        html = response.text or ""
+        soup = BeautifulSoup(html, "html.parser")
+        validate_message = _netflix_validate_tv_code_message(soup)
+        if validate_message:
+            return False, validate_message, False
+        if _is_login_success(soup):
+            return True, "Login TV SUCCESS", False
+        reason = _detect_tv_code_form_reason(soup) or _extract_error_reason(html)
+        return False, reason, True
+    except Exception as exc:
+        return False, f"Failed to parse Netflix response: {exc}", True
+
+
+# ---------------------------------------------------------------------------
+# Login-link handler — sync legacy path and async spec path.
+# ---------------------------------------------------------------------------
+def _get_login_link_sync(payload: LoginCookieRequest) -> LoginLinkResponse:
+    """Original sync /login-link body. Retained for CHECKER_ASYNC_MODE=false."""
     print("Start processing login link request...")
     active_device = _normalize_active_device(payload.active_device)
     cookie_dict = _extract_cookie_dict(payload.cookies)
@@ -1371,16 +2030,15 @@ def get_login_link(payload: LoginCookieRequest, _: None = Depends(require_api_to
             reason="TV_code is required for active_device tv",
             active_device=active_device,
             tv_activation_ok=False,
-            retry_login_TV=False
+            retry_login_TV=False,
         )
 
-    cookie_check = check_cookie(
+    cookie_check = _check_cookie_sync(
         CookieCheckRequest(
             cookies=cookie_dict,
             proxy=payload.proxy,
             include_config_info=True,
-        ),
-        None,
+        )
     )
     if not cookie_check.valid_cookie:
         return LoginLinkResponse(
@@ -1406,15 +2064,15 @@ def get_login_link(payload: LoginCookieRequest, _: None = Depends(require_api_to
             info_fields=cookie_check.info_fields,
         )
 
-    if active_device != 'tv': 
+    if active_device != 'tv':
         nftoken_data, nftoken_error = checker.create_nftoken(
             cookie_dict,
             attempts=payload.nftoken_attempts,
             proxy=cookie_check.proxy_used,
         )
-        print('NFToken data:', nftoken_data)
-        print('NFToken error:', nftoken_error)
-        if (nftoken_error):
+        _log_or_print_token("NFToken", (nftoken_data or {}).get("token"))
+        if nftoken_error:
+            print('NFToken error:', nftoken_error)
             return LoginLinkResponse(
                 ok=True,
                 valid_cookie=False,
@@ -1426,9 +2084,14 @@ def get_login_link(payload: LoginCookieRequest, _: None = Depends(require_api_to
             )
         has_nftoken = checker.has_usable_nftoken(nftoken_data)
         token_value = (nftoken_data or {}).get("token") if has_nftoken else None
-        netflix_link_prefix = f"https://netflix.com/?nftoken=" 
-        login_link = f"{netflix_link_prefix}{token_value}" if token_value else None
-        print('Generated login link:', login_link)
+        # NGK bug fix: use build_nftoken_links so mobile devices get the
+        # /unsupported?nftoken= form, not the same URL as PC.
+        link_pairs = checker.build_nftoken_links(
+            token_value,
+            mode="mobile" if active_device == "mobile" else "pc",
+        )
+        login_link = link_pairs[0][1] if link_pairs else None
+        _log_or_print_token("login_link", login_link)
         if not login_link:
             return LoginLinkResponse(
                 ok=True,
@@ -1439,6 +2102,7 @@ def get_login_link(payload: LoginCookieRequest, _: None = Depends(require_api_to
                 cookies=cookie_dict,
                 active_device=active_device,
             )
+        expires_utc = (nftoken_data or {}).get("expires_at_utc") if has_nftoken else None
         return LoginLinkResponse(
             ok=True,
             valid_cookie=True,
@@ -1448,7 +2112,10 @@ def get_login_link(payload: LoginCookieRequest, _: None = Depends(require_api_to
             info_fields=cookie_check.info_fields,
             active_device=active_device,
             login_link=login_link,
-            nftoken_expires_at_utc=(nftoken_data or {}).get("expires_at_utc") if has_nftoken else None,
+            nftoken_expires_at_utc=expires_utc,
+            nftoken_expires_at_unix=checker.get_nftoken_expiry_unix(expires_utc) if expires_utc else None,
+            checked_at=int(time.time()),
+            cache_hit=False,
         )
     else:
         tv_activation_ok = None
@@ -1461,7 +2128,9 @@ def get_login_link(payload: LoginCookieRequest, _: None = Depends(require_api_to
         )
         has_nftoken = checker.has_usable_nftoken(nftoken_data)
         token_value = (nftoken_data or {}).get("token") if has_nftoken else None
-        login_link = f"https://netflix.com/?nftoken={token_value}" if token_value else None
+        # Selenium fallback is a PC (browser) flow, so use pc mode.
+        pc_links = checker.build_nftoken_links(token_value, mode="pc")
+        login_link = pc_links[0][1] if pc_links else None
 
         if nftoken_error or not login_link:
             tv_activation_ok = False
@@ -1475,8 +2144,13 @@ def get_login_link(payload: LoginCookieRequest, _: None = Depends(require_api_to
                 proxy_url=cookie_check.proxy_used,
             )
 
-        print(f"TV activation result: ok={tv_activation_ok}, reason={tv_activation_reason}, is_retry={is_retry_login_TV}")
+        _log_or_print_token("TV login_link", login_link)
+        print(
+            f"TV activation result: ok={tv_activation_ok}, "
+            f"reason={tv_activation_reason}, is_retry={is_retry_login_TV}"
+        )
 
+        expires_utc = (nftoken_data or {}).get("expires_at_utc") if has_nftoken else None
         return LoginLinkResponse(
             ok=True,
             valid_cookie=True,
@@ -1488,4 +2162,230 @@ def get_login_link(payload: LoginCookieRequest, _: None = Depends(require_api_to
             active_device=active_device,
             tv_activation_ok=tv_activation_ok,
             retry_login_TV=is_retry_login_TV,
+            nftoken_expires_at_utc=expires_utc,
+            nftoken_expires_at_unix=checker.get_nftoken_expiry_unix(expires_utc) if expires_utc else None,
+            checked_at=int(time.time()),
+            cache_hit=False,
         )
+
+
+async def _get_login_link_async(payload: LoginCookieRequest) -> LoginLinkResponse:
+    """Async /login-link body honoring FRESHNESS_CONTRACT_ENABLED and
+    TV_HTTP_MODE. Populates the new checked_at / cache_hit /
+    nftoken_expires_at_unix response fields."""
+    print("Start processing login link request (async)...")
+    active_device = _normalize_active_device(payload.active_device)
+    cookie_dict = _extract_cookie_dict(payload.cookies)
+    cookie_header = _build_cookie_header(cookie_dict)
+    _validate_required_cookies(cookie_dict)
+
+    if active_device == "tv" and not payload.TV_code:
+        return LoginLinkResponse(
+            ok=True,
+            valid_cookie=True,
+            status_code=400,
+            reason="TV_code is required for active_device tv",
+            active_device=active_device,
+            tv_activation_ok=False,
+            retry_login_TV=False,
+            checked_at=int(time.time()),
+            cache_hit=False,
+        )
+
+    now = int(time.time())
+    should_skip_check = (
+        settings.FRESHNESS_CONTRACT_ENABLED
+        and payload.min_freshness_seconds > 0
+        and payload.cookie_last_checked_at is not None
+        and (now - payload.cookie_last_checked_at) <= payload.min_freshness_seconds
+    )
+
+    if should_skip_check:
+        cookie_check = CookieCheckResponse(
+            ok=True,
+            valid_cookie=True,
+            is_subscribed=True,
+            status_code=200,
+            reason=None,
+            cookie_header=cookie_header,
+            cookies=cookie_dict,
+            proxy_source="cache",
+            proxy_used=None,
+            proxies_tried=0,
+        )
+        checked_at = int(payload.cookie_last_checked_at)
+        cache_hit = True
+    else:
+        cookie_check = await check_cookie_async(
+            CookieCheckRequest(
+                cookies=cookie_dict,
+                proxy=payload.proxy,
+                include_config_info=True,
+            )
+        )
+        checked_at = int(time.time())
+        cache_hit = False
+
+    if not cookie_check.valid_cookie:
+        return LoginLinkResponse(
+            ok=True,
+            valid_cookie=False,
+            status_code=cookie_check.status_code,
+            reason=cookie_check.reason or "invalid cookie",
+            cookie_header=cookie_header,
+            cookies=cookie_dict,
+            active_device=active_device,
+            checked_at=checked_at,
+            cache_hit=cache_hit,
+        )
+
+    if cookie_check.info_fields and cookie_check.info_fields.get("hold_status") == "Yes":
+        return LoginLinkResponse(
+            ok=True,
+            valid_cookie=False,
+            status_code=403,
+            reason="Account is on hold",
+            cookie_header=cookie_header,
+            cookies=cookie_dict,
+            active_device=active_device,
+            info_fields=cookie_check.info_fields,
+            checked_at=checked_at,
+            cache_hit=cache_hit,
+        )
+
+    if active_device != "tv":
+        with _span("create_nftoken_async") as span:
+            client = await get_httpx()
+            nftoken_data, nftoken_error = await checker.create_nftoken_async(
+                client,
+                cookie_dict,
+                attempts=payload.nftoken_attempts,
+                proxy=cookie_check.proxy_used,
+            )
+            span.set_attribute("cache.hit", cache_hit)
+            span.set_attribute("attempt", payload.nftoken_attempts)
+            span.set_attribute("valid_cookie", True)
+
+        _log_or_print_token("NFToken", (nftoken_data or {}).get("token"))
+        if nftoken_error:
+            return LoginLinkResponse(
+                ok=True,
+                valid_cookie=False,
+                status_code=401,
+                reason=nftoken_error,
+                cookie_header=cookie_header,
+                cookies=cookie_dict,
+                active_device=active_device,
+                checked_at=checked_at,
+                cache_hit=cache_hit,
+            )
+        has_nftoken = checker.has_usable_nftoken(nftoken_data)
+        token_value = (nftoken_data or {}).get("token") if has_nftoken else None
+        # Bug fix: mobile builds /unsupported?nftoken=; pc keeps /?nftoken=.
+        link_pairs = checker.build_nftoken_links(
+            token_value,
+            mode="mobile" if active_device == "mobile" else "pc",
+        )
+        login_link = link_pairs[0][1] if link_pairs else None
+        _log_or_print_token("login_link", login_link)
+        if not login_link:
+            return LoginLinkResponse(
+                ok=True,
+                valid_cookie=False,
+                status_code=401,
+                reason="Failed to generate login link",
+                cookie_header=cookie_header,
+                cookies=cookie_dict,
+                active_device=active_device,
+                checked_at=checked_at,
+                cache_hit=cache_hit,
+            )
+        expires_utc = (nftoken_data or {}).get("expires_at_utc") if has_nftoken else None
+        return LoginLinkResponse(
+            ok=True,
+            valid_cookie=True,
+            status_code=200,
+            cookie_header=cookie_header,
+            cookies=cookie_dict,
+            info_fields=cookie_check.info_fields,
+            active_device=active_device,
+            login_link=login_link,
+            nftoken_expires_at_utc=expires_utc,
+            nftoken_expires_at_unix=checker.get_nftoken_expiry_unix(expires_utc) if expires_utc else None,
+            checked_at=checked_at,
+            cache_hit=cache_hit,
+        )
+
+    # active_device == "tv"
+    with _span("create_nftoken_async") as span:
+        client = await get_httpx()
+        nftoken_data, nftoken_error = await checker.create_nftoken_async(
+            client,
+            cookie_dict,
+            attempts=payload.nftoken_attempts,
+            proxy=cookie_check.proxy_used,
+        )
+        span.set_attribute("cache.hit", cache_hit)
+        span.set_attribute("attempt", payload.nftoken_attempts)
+
+    has_nftoken = checker.has_usable_nftoken(nftoken_data)
+    token_value = (nftoken_data or {}).get("token") if has_nftoken else None
+    pc_links = checker.build_nftoken_links(token_value, mode="pc")
+    login_link = pc_links[0][1] if pc_links else None
+
+    tv_activation_ok: Optional[bool] = None
+    tv_activation_reason: Optional[str] = None
+    is_retry_login_TV = False
+
+    if nftoken_error or not login_link:
+        tv_activation_ok = False
+        tv_activation_reason = nftoken_error or "Failed to generate login link"
+        is_retry_login_TV = True
+    else:
+        if settings.TV_HTTP_MODE:
+            tv_activation_ok, tv_activation_reason, is_retry_login_TV = await login_netflix_tv_async(
+                tv_code=payload.TV_code,
+                cookie_header=cookie_header,
+                proxy_url=cookie_check.proxy_used,
+            )
+        else:
+            tv_activation_ok, tv_activation_reason, is_retry_login_TV = await _to_thread(
+                _activate_tv_code_with_selenium,
+                login_link,
+                payload.TV_code,
+                cookie_check.proxy_used,
+            )
+
+    _log_or_print_token("TV login_link", login_link)
+    print(
+        f"TV activation result: ok={tv_activation_ok}, "
+        f"reason={tv_activation_reason}, is_retry={is_retry_login_TV}"
+    )
+    expires_utc = (nftoken_data or {}).get("expires_at_utc") if has_nftoken else None
+    return LoginLinkResponse(
+        ok=True,
+        valid_cookie=True,
+        status_code=200,
+        cookie_header=cookie_header,
+        reason=tv_activation_reason,
+        cookies=cookie_dict,
+        info_fields=cookie_check.info_fields,
+        active_device=active_device,
+        tv_activation_ok=tv_activation_ok,
+        retry_login_TV=is_retry_login_TV,
+        nftoken_expires_at_utc=expires_utc,
+        nftoken_expires_at_unix=checker.get_nftoken_expiry_unix(expires_utc) if expires_utc else None,
+        checked_at=checked_at,
+        cache_hit=cache_hit,
+    )
+
+
+@app.post("/login-link", response_model=LoginLinkResponse)
+async def get_login_link(
+    payload: LoginCookieRequest, _: None = Depends(require_api_token)
+) -> LoginLinkResponse:
+    """Async dispatcher — sync fallback runs in a worker thread so the loop
+    stays responsive when CHECKER_ASYNC_MODE=false."""
+    if settings.CHECKER_ASYNC_MODE and httpx is not None:
+        return await _get_login_link_async(payload)
+    return await _to_thread(_get_login_link_sync, payload)
